@@ -24,10 +24,21 @@ ALIGN = "__attribute__((aligned(4)))"
 def c_array(ctype, name, arr, per_line=16):
     arr = np.asarray(arr)
     dims = "".join(f"[{d}]" for d in arr.shape)
-    flat = arr.reshape(-1).tolist()
+
+    def values(flat, indent):
+        return [indent + ", ".join(str(int(v)) for v in flat[i:i + per_line]) + ","
+                for i in range(0, len(flat), per_line)]
+
     lines = []
-    for i in range(0, len(flat), per_line):
-        lines.append("    " + ", ".join(str(int(v)) for v in flat[i:i + per_line]) + ",")
+    if arr.ndim == 1:
+        lines = values(arr.tolist(), "    ")
+    elif arr.ndim == 2:
+        for row in arr.tolist():
+            lines.append("    {")
+            lines += values(row, "        ")
+            lines.append("    },")
+    else:
+        raise ValueError("only 1-D and 2-D arrays are supported")
     return f"static const {ctype} {name}{dims} {ALIGN} = {{\n" + "\n".join(lines) + "\n};\n"
 
 

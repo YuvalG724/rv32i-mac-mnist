@@ -21,7 +21,7 @@ RTL_INC := $(wildcard rtl/*.vh)
 .PHONY: all test lint test-unit test-isa test-rv32ui test-c clean
 all: test
 
-test: lint test-unit test-isa test-rv32ui test-c test-model
+test: lint test-unit test-isa test-rv32ui test-c test-model test-infer
 	@echo "=== make test: all passed ==="
 
 # ---------------------------------------------------------------- lint
@@ -104,7 +104,7 @@ $(BUILD)/sw/lib.o: sw/common/lib.c sw/common/lib.h sw/common/mmio.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fno-builtin -c -o $@ $<
 
-C_TESTS    := hello stack globals swmul
+C_TESTS    := hello stack globals swmul nn_unit
 C_TEST_ELF := $(addprefix $(BUILD)/c/,$(addsuffix .elf,$(C_TESTS)))
 
 $(BUILD)/c/%.elf: sw/programs/tests/%.c $(COMMON_OBJ) sw/link.ld sw/common/lib.h sw/common/mmio.h
@@ -136,6 +136,38 @@ test-c: $(BUILD)/tb_soc.vvp $(VSOC) $(C_TEST_ELF) $(C_TEST_ELF:.elf=.hex)
 	    bash scripts/run_soc_tests.sh $(BUILD)/tb_soc.vvp $(filter-out %/swmul.elf,$(C_TEST_ELF))
 	@EXPECT_DIR=sw/programs/tests MAX_CYCLES=200000000 NM=$(NM) \
 	    bash scripts/run_soc_tests.sh $(VSOC) $(C_TEST_ELF)
+
+# ---------------------------------------------------------------- inference (Phase 4+)
+# All variants share nn.c and main.c and the same CFLAGS; only the dot
+# product (sw/infer/dot_<variant>.c) differs.
+INFER_VARIANTS := sw
+INFER_INC := -Isw/infer -Isw/model
+INFER_DEPS := sw/infer/nn.h sw/model/model.h sw/model/test_images.h sw/common/lib.h sw/common/mmio.h
+INFER_ELF := $(addprefix $(BUILD)/infer/infer_,$(addsuffix .elf,$(INFER_VARIANTS)))
+
+$(BUILD)/infer/%.o: sw/infer/%.c $(INFER_DEPS)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(INFER_INC) -c -o $@ $<
+
+$(BUILD)/infer/infer_%.elf: $(COMMON_OBJ) $(BUILD)/infer/main.o $(BUILD)/infer/nn.o $(BUILD)/infer/dot_%.o sw/link.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wl,-Map,$(@:.elf=.map) -o $@ $(filter %.o,$^) -lgcc
+
+# nn_unit: requant/argmax/dot unit test, linked with the software dot product
+$(BUILD)/c/nn_unit.elf: sw/programs/tests/nn_unit.c $(COMMON_OBJ) $(BUILD)/infer/nn.o $(BUILD)/infer/dot_sw.o sw/link.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(INFER_INC) $(LDFLAGS) -o $@ $(COMMON_OBJ) $(BUILD)/infer/nn.o $(BUILD)/infer/dot_sw.o $< -lgcc
+
+.PHONY: test-infer
+test-infer: $(VSOC) $(INFER_ELF) $(INFER_ELF:.elf=.hex)
+	@echo "=== C inference vs Python reference (100 images, every intermediate value) ==="
+	@for e in $(INFER_ELF); do \
+	    if $(OBJDUMP) -d $$e | grep -E '\s(mul|mulh|mulhu|mulhsu|div|divu|rem|remu)\s' ; then \
+	        echo "FAIL $$e contains M-extension instructions"; exit 1; fi; done
+	@$(NM) $(BUILD)/infer/infer_sw.elf | grep -q ' __mulsi3$$' || { echo "FAIL infer_sw does not use __mulsi3"; exit 1; }
+	@MAX_CYCLES=2000000000 NM=$(NM) bash scripts/run_soc_tests.sh $(VSOC) $(INFER_ELF)
+	@set -e; for v in $(INFER_VARIANTS); do \
+	    cd ml && $(PYTHON) check_infer.py ../$(BUILD)/infer/infer_$$v.verilator.out \
+	        --name $$v --json ../$(BUILD)/infer/infer_$$v.json; cd ..; done
 
 # ---------------------------------------------------------------- model (Phase 3)
 # `make model` regenerates everything from scratch (downloads MNIST, needs torch).
