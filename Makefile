@@ -18,10 +18,10 @@ BUILD   := build
 RTL     := $(wildcard rtl/*.v)
 RTL_INC := $(wildcard rtl/*.vh)
 
-.PHONY: all test lint test-unit test-isa clean
+.PHONY: all test lint test-unit test-isa test-rv32ui test-c clean
 all: test
 
-test: lint test-unit test-isa
+test: lint test-unit test-isa test-rv32ui test-c
 	@echo "=== make test: all passed ==="
 
 # ---------------------------------------------------------------- lint
@@ -60,11 +60,82 @@ $(BUILD)/trap/%.elf: sw/tests/trap/%.S sw/tests/test_macros.h sw/tests/link.ld
 	$(CC) $(ASM_FLAGS) -o $@ $<
 
 %.hex: %.elf scripts/elf2hex.py
-	$(PY) scripts/elf2hex.py $< $@ --size $(RAM_SIZE)
+	$(PY) scripts/elf2hex.py $< $@ --size $(RAM_SIZE) --fill 0xdeadbeef
 
 test-isa: $(BUILD)/tb_soc.vvp $(ISA_ELF) $(ISA_ELF:.elf=.hex)
 	@echo "=== directed ISA and trap tests ==="
 	@NM=$(NM) bash scripts/run_soc_tests.sh $(BUILD)/tb_soc.vvp $(ISA_ELF)
+
+# ---------------------------------------------------------------- riscv-tests rv32ui
+# All rv32ui tests found upstream except ma_data: misaligned data access is
+# unsupported by design (it traps).
+RVT        := tests/riscv-tests
+RV32UI_EXCLUDE := ma_data
+RV32UI_ALL := $(basename $(notdir $(wildcard $(RVT)/isa/rv32ui/*.S)))
+RV32UI     := $(filter-out $(RV32UI_EXCLUDE),$(RV32UI_ALL))
+RV32UI_ELF := $(addprefix $(BUILD)/rv32ui/rv32ui-p-,$(addsuffix .elf,$(RV32UI)))
+# zifencei only lets the assembler accept the fence.i mnemonic; the CPU
+# executes fence.i as a no-op.
+RVT_FLAGS  := -march=rv32i_zifencei -mabi=ilp32 -nostdlib -nostartfiles \
+              -Itests/env -I$(RVT)/isa/macros/scalar -T tests/env/link.ld \
+              -Wl,--build-id=none -Wl,--no-warn-rwx-segments
+
+$(BUILD)/rv32ui/rv32ui-p-%.elf: $(RVT)/isa/rv32ui/%.S tests/env/riscv_test.h tests/env/link.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(RVT_FLAGS) -o $@ $<
+
+test-rv32ui: $(BUILD)/tb_soc.vvp $(RV32UI_ELF) $(RV32UI_ELF:.elf=.hex)
+	@echo "=== riscv-tests rv32ui-p ($(words $(RV32UI)) tests; excluded: $(RV32UI_EXCLUDE)) ==="
+	@test -n "$(RV32UI)" || { echo "riscv-tests not found: run git submodule update --init"; exit 1; }
+	@NM=$(NM) bash scripts/run_soc_tests.sh $(BUILD)/tb_soc.vvp $(RV32UI_ELF)
+
+# ---------------------------------------------------------------- C programs
+# Same flags for every C program (and later every inference variant).
+CFLAGS     := $(ARCH) -O2 -ffreestanding -nostdlib -nostartfiles -mstrict-align \
+              -Wall -Wextra -Werror -Isw/common
+LDFLAGS    := -T sw/link.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments
+COMMON_OBJ := $(BUILD)/sw/crt0.o $(BUILD)/sw/lib.o
+
+$(BUILD)/sw/crt0.o: sw/crt0.S
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@ $<
+# -fno-builtin: keep memset/memcpy loops from being turned into calls to themselves
+$(BUILD)/sw/lib.o: sw/common/lib.c sw/common/lib.h sw/common/mmio.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -fno-builtin -c -o $@ $<
+
+C_TESTS    := hello stack globals swmul
+C_TEST_ELF := $(addprefix $(BUILD)/c/,$(addsuffix .elf,$(C_TESTS)))
+
+$(BUILD)/c/%.elf: sw/programs/tests/%.c $(COMMON_OBJ) sw/link.ld sw/common/lib.h sw/common/mmio.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wl,-Map,$(@:.elf=.map) -o $@ $(COMMON_OBJ) $< -lgcc
+
+# ---------------------------------------------------------------- Verilator harness
+VL_DIR := $(BUILD)/verilator
+VSOC   := $(VL_DIR)/Vsoc
+$(VSOC): tb/sim_main.cpp $(RTL) $(RTL_INC)
+	@mkdir -p $(VL_DIR)
+	$(VERILATOR) --cc --exe --build -j 0 -O3 -Irtl -DSIM_HEX_PLUSARG --top-module soc \
+	    -Mdir $(VL_DIR) -o Vsoc -CFLAGS -O2 tb/sim_main.cpp $(RTL) > $(VL_DIR)/build.log 2>&1 \
+	    || { cat $(VL_DIR)/build.log; exit 1; }
+
+test-c: $(BUILD)/tb_soc.vvp $(VSOC) $(C_TEST_ELF) $(C_TEST_ELF:.elf=.hex)
+	@echo "=== C programs (rv32i, software multiply via libgcc) ==="
+	@# No M-extension instruction may appear in any C program ...
+	@for e in $(C_TEST_ELF); do \
+	    if $(OBJDUMP) -d $$e | grep -E '\s(mul|mulh|mulhu|mulhsu|div|divu|rem|remu)\s' ; then \
+	        echo "FAIL $$e contains M-extension instructions"; exit 1; fi; done
+	@# ... and swmul must really go through libgcc
+	@for s in __mulsi3 __muldi3 __divsi3 __modsi3 __udivsi3 __umodsi3; do \
+	    $(NM) $(BUILD)/c/swmul.elf | grep -q " $$s$$" || { echo "FAIL swmul.elf lacks $$s"; exit 1; }; done
+	@echo "check: no M-extension instructions; swmul links libgcc mul/div routines"
+	@# Short programs on both simulators; every program on Verilator
+	@# (swmul runs ~39M cycles, too long for Icarus).
+	@EXPECT_DIR=sw/programs/tests MAX_CYCLES=5000000 NM=$(NM) \
+	    bash scripts/run_soc_tests.sh $(BUILD)/tb_soc.vvp $(filter-out %/swmul.elf,$(C_TEST_ELF))
+	@EXPECT_DIR=sw/programs/tests MAX_CYCLES=200000000 NM=$(NM) \
+	    bash scripts/run_soc_tests.sh $(VSOC) $(C_TEST_ELF)
 
 clean:
 	rm -rf $(BUILD)

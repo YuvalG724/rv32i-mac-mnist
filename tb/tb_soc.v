@@ -3,6 +3,7 @@
 //   +max_cycles=<n>      timeout (default 2,000,000)
 //   +expect_trap=<n>     pass only if the CPU traps with this cause
 //   +expect_pc=<hex>     ... at this PC (required with +expect_trap)
+//   +out=<file>          also write the program's putc output to <file>
 // Without +expect_trap: pass only if the program writes 0 to the exit register.
 // Exit status: 0 pass, 1 fail. Last line is "PASS ..." or "FAIL ...".
 module tb_soc;
@@ -23,6 +24,8 @@ module tb_soc;
     reg [8*512-1:0] hexfile;
     integer max_cycles, expect_trap, cycles;
     reg [31:0] expect_pc;
+    reg [8*512-1:0] outfile;
+    integer outfd;
 
     initial begin
         if (!$value$plusargs("hex=%s", hexfile)) begin
@@ -38,6 +41,14 @@ module tb_soc;
             end
             expect_pc = 0;
         end
+        if ($value$plusargs("out=%s", outfile)) begin
+            outfd = $fopen(outfile, "w");
+            if (outfd == 0) begin
+                $display("FAIL cannot open +out file");
+                $finish_and_return(1);
+            end
+        end else
+            outfd = 0;
         $readmemh(hexfile, dut.u_ram.mem);
         cycles = 0;
         repeat (4) @(posedge clk);
@@ -47,8 +58,12 @@ module tb_soc;
     always @(posedge clk) begin
         if (!rst) begin
             cycles = cycles + 1;
-            if (putc_valid)
+            if (putc_valid) begin
                 $write("%c", putc_data);
+                if (outfd != 0) $fwrite(outfd, "%c", putc_data);
+            end
+            if ((exit_valid || trap || cycles >= max_cycles) && outfd != 0)
+                $fclose(outfd);
             if (exit_valid) begin
                 $fflush;
                 if (expect_trap != 0) begin

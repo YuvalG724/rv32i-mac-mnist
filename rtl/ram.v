@@ -29,6 +29,15 @@ module ram #(
             $readmemh(INIT_FILE, mem);
     end
 
+`ifdef SIM_HEX_PLUSARG
+    // Simulation only (Verilator harness): load the image named by +hex=<file>.
+    reg [8*512-1:0] sim_hexfile;
+    initial begin
+        if ($value$plusargs("hex=%s", sim_hexfile))
+            $readmemh(sim_hexfile, mem);
+    end
+`endif
+
     always @(posedge clk) begin
         if (we) begin
             if (be[0]) mem[a][7:0]   <= wdata[7:0];
