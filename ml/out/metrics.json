@@ -1,0 +1,9 @@
+{
+  "test_images": 10000,
+  "float_correct": 9660,
+  "int8_correct": 9655,
+  "float_accuracy_pct": 96.6,
+  "int8_accuracy_pct": 96.55,
+  "drop_pp": 0.05,
+  "shift": 9
+}

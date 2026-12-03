@@ -21,7 +21,7 @@ RTL_INC := $(wildcard rtl/*.vh)
 .PHONY: all test lint test-unit test-isa test-rv32ui test-c clean
 all: test
 
-test: lint test-unit test-isa test-rv32ui test-c
+test: lint test-unit test-isa test-rv32ui test-c test-model
 	@echo "=== make test: all passed ==="
 
 # ---------------------------------------------------------------- lint
@@ -136,6 +136,19 @@ test-c: $(BUILD)/tb_soc.vvp $(VSOC) $(C_TEST_ELF) $(C_TEST_ELF:.elf=.hex)
 	    bash scripts/run_soc_tests.sh $(BUILD)/tb_soc.vvp $(filter-out %/swmul.elf,$(C_TEST_ELF))
 	@EXPECT_DIR=sw/programs/tests MAX_CYCLES=200000000 NM=$(NM) \
 	    bash scripts/run_soc_tests.sh $(VSOC) $(C_TEST_ELF)
+
+# ---------------------------------------------------------------- model (Phase 3)
+# `make model` regenerates everything from scratch (downloads MNIST, needs torch).
+# The trained/quantised model and the C headers are committed, so
+# `make test` only needs NumPy and the MNIST files.
+.PHONY: model test-model
+model:
+	cd ml && $(PYTHON) train.py && $(PYTHON) quantize.py && $(PYTHON) evaluate.py && $(PYTHON) export.py
+
+test-model:
+	@echo "=== model: integer reference checks and accuracy on 10,000 test images ==="
+	cd ml && $(PYTHON) test_ref_model.py
+	cd ml && $(PYTHON) evaluate.py --check
 
 clean:
 	rm -rf $(BUILD)

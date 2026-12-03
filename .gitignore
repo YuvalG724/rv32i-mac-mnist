@@ -3,3 +3,4 @@ build/
 *.fst
 __pycache__/
 .venv/
+ml/data/
