@@ -9,7 +9,9 @@
 // CPI: 2 for all instructions except loads (3). This includes the custom
 // MAC instructions (mac.clr, mac4, mac.rd, mac1).
 `include "defs.vh"
-module cpu (
+module cpu #(
+    parameter HAS_MAC = 1   // 0: no MAC unit; custom-0 instructions trap as illegal
+) (
     input  wire        clk,
     input  wire        rst,
     output reg  [31:0] mem_addr,
@@ -48,7 +50,7 @@ module cpu (
     wire        d_reg_we, d_wb_pc4, d_load, d_store, d_branch, d_jal, d_jalr;
     wire        d_mac, d_wb_mac;
 
-    decoder u_dec (
+    decoder #(.HAS_MAC(HAS_MAC)) u_dec (
         .instr(instr), .legal(d_legal), .is_ecall(d_ecall), .is_ebreak(d_ebreak),
         .alu_op(d_alu_op), .a_sel(d_a_sel), .b_imm(d_b_imm), .imm_sel(d_imm_sel),
         .reg_we(d_reg_we), .wb_pc4(d_wb_pc4), .is_load(d_load), .is_store(d_store),
@@ -118,9 +120,16 @@ module cpu (
     // ---------------- MAC unit ----------------
     // Updates on the edge that ends EXEC of a legal MAC instruction.
     wire [31:0] mac_acc;
-    wire        mac_en = (state == S_EXEC) & d_mac & ~ex_trap;
-    mac u_mac (.clk(clk), .rst(rst), .en(mac_en), .op(instr[13:12]),
-               .a(rs1v), .b(rs2v), .acc(mac_acc));
+    generate
+        if (HAS_MAC != 0) begin : g_mac
+            wire mac_en = (state == S_EXEC) & d_mac & ~ex_trap;
+            mac u_mac (.clk(clk), .rst(rst), .en(mac_en), .op(instr[13:12]),
+                       .a(rs1v), .b(rs2v), .acc(mac_acc));
+        end else begin : g_no_mac
+            assign mac_acc = 32'd0;     // never selected: the decoder rejects custom-0
+            wire unused_mac = &{1'b0, d_mac};
+        end
+    endgenerate
 
     // ---------------- memory interface and write-back ----------------
     always @(*) begin

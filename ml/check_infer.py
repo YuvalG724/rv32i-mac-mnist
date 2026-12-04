@@ -116,6 +116,7 @@ def main():
         "cycles_max": max(cycles),
         "cycles_mean": sum(cycles) / len(cycles),
         "cycles_per_image": cycles,
+        "preds": [images[n]["pred"] for n in range(N_IMAGES)],
     }
     if args.json:
         with open(args.json, "w") as fh:

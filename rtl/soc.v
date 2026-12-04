@@ -4,7 +4,8 @@
 `include "defs.vh"
 module soc #(
     parameter SIZE_BYTES = 65536,
-    parameter INIT_FILE  = ""
+    parameter INIT_FILE  = "",
+    parameter HAS_MAC    = 1
 ) (
     input  wire        clk,
     input  wire        rst,
@@ -21,7 +22,7 @@ module soc #(
     wire        mem_re, mem_we;
     wire [3:0]  mem_be;
 
-    cpu u_cpu (
+    cpu #(.HAS_MAC(HAS_MAC)) u_cpu (
         .clk(clk), .rst(rst),
         .mem_addr(mem_addr), .mem_re(mem_re), .mem_we(mem_we), .mem_be(mem_be),
         .mem_wdata(mem_wdata), .mem_rdata(mem_rdata),

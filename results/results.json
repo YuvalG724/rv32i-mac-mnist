@@ -1,0 +1,29 @@
+{
+  "sw": {
+    "total": 613165.64,
+    "dot": 610754.24,
+    "total_min": 504246,
+    "total_max": 760980,
+    "correct100": 98,
+    "values": 13900,
+    "empty": 9
+  },
+  "mac1": {
+    "total": 188770.4,
+    "dot": 186357.0,
+    "total_min": 188766,
+    "total_max": 188776,
+    "correct100": 98,
+    "values": 13900,
+    "empty": 9
+  },
+  "mac4": {
+    "total": 57670.4,
+    "dot": 55257.0,
+    "total_min": 57666,
+    "total_max": 57676,
+    "correct100": 98,
+    "values": 13900,
+    "empty": 9
+  }
+}

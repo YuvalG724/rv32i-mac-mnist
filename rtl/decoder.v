@@ -4,7 +4,9 @@
 // custom-0 (opcode 0x0B) carries the MAC instructions (funct7 = 0):
 //   funct3 000 mac.clr, 001 mac4 rs1,rs2, 010 mac.rd rd, 011 mac1 rs1,rs2
 `include "defs.vh"
-module decoder (
+module decoder #(
+    parameter HAS_MAC = 1   // 0: custom-0 is illegal (CPU without the MAC unit)
+) (
     input  wire [31:0] instr,
     output reg         legal,
     output reg         is_ecall,
@@ -125,7 +127,7 @@ module decoder (
                 is_ebreak = (instr == 32'h00100073);
                 legal     = is_ecall || is_ebreak;
             end
-            `OP_CUSTOM0: begin  // MAC unit; fields an instruction does not use must be x0
+            `OP_CUSTOM0: if (HAS_MAC != 0) begin  // MAC unit; unused fields must be x0
                 is_mac = 1'b1;
                 b_imm  = 1'b0;
                 case (funct3)

@@ -15,7 +15,11 @@ module tb_soc;
     wire [31:0] exit_code, pc;
     wire [3:0]  trap_cause;
 
+`ifdef NO_MAC
+    soc #(.SIZE_BYTES(65536), .HAS_MAC(0)) dut (
+`else
     soc #(.SIZE_BYTES(65536)) dut (
+`endif
         .clk(clk), .rst(rst), .tx_ready(1'b1),
         .putc_valid(putc_valid), .putc_data(putc_data),
         .exit_valid(exit_valid), .exit_code(exit_code),

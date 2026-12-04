@@ -21,13 +21,15 @@ RTL_INC := $(wildcard rtl/*.vh)
 .PHONY: all test lint test-unit test-isa test-rv32ui test-c clean
 all: test
 
-test: lint test-unit test-isa test-rv32ui test-c test-model test-infer
+test: lint test-unit test-isa test-rv32ui test-c test-model test-infer test-nomac
 	@echo "=== make test: all passed ==="
 
 # ---------------------------------------------------------------- lint
 lint:
 	@echo "=== lint (verilator -Wall) ==="
 	$(VERILATOR) --lint-only -Wall -Irtl --top-module soc $(RTL)
+	$(VERILATOR) --lint-only -Wall -Irtl --top-module synth_top -GHAS_MAC=1 $(RTL) fpga/synth_top.v
+	$(VERILATOR) --lint-only -Wall -Irtl --top-module synth_top -GHAS_MAC=0 $(RTL) fpga/synth_top.v
 
 # ---------------------------------------------------------------- unit tests
 UNIT_TBS := tb_alu tb_regfile tb_immgen tb_branch_unit tb_lsu tb_decoder tb_ram tb_mmio tb_mac
@@ -190,6 +192,72 @@ test-infer: $(VSOC) $(INFER_ELF) $(INFER_ELF:.elf=.hex)
 	@set -e; for v in $(INFER_VARIANTS); do \
 	    cd ml && $(PYTHON) check_infer.py ../$(BUILD)/infer/infer_$$v.verilator.out \
 	        --name $$v --json ../$(BUILD)/infer/infer_$$v.json; cd ..; done
+
+# ---------------------------------------------------------------- without-MAC configuration
+# The CPU built with HAS_MAC = 0 (the synthesis baseline) is tested too:
+# lint, every non-MAC directed test, every trap test, MAC instructions
+# trapping, rv32ui, and software inference matching the reference.
+NOMAC_SRC := $(wildcard sw/tests/nomac/*.S)
+NOMAC_ELF := $(filter-out %/mac.elf %/mac_random.elf,$(ISA_ELF)) \
+             $(patsubst sw/tests/%.S,$(BUILD)/%.elf,$(NOMAC_SRC))
+VSOC_NOMAC := $(BUILD)/verilator_nomac/Vsoc
+
+$(BUILD)/nomac/%.elf: sw/tests/nomac/%.S sw/tests/test_macros.h sw/tests/link.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(ASM_FLAGS) -o $@ $<
+
+$(BUILD)/tb_soc_nomac.vvp: tb/tb_soc.v $(RTL) $(RTL_INC)
+	@mkdir -p $(dir $@)
+	$(IVERILOG) -DNO_MAC -s tb_soc -o $@ $< $(RTL)
+
+$(VSOC_NOMAC): tb/sim_main.cpp $(RTL) $(RTL_INC)
+	@mkdir -p $(dir $@)
+	$(VERILATOR) --cc --exe --build -j 0 -O3 -Irtl -DSIM_HEX_PLUSARG -GHAS_MAC=0 --top-module soc \
+	    -Mdir $(dir $@) -o Vsoc -CFLAGS -O2 tb/sim_main.cpp $(RTL) > $(dir $@)build.log 2>&1 \
+	    || { cat $(dir $@)build.log; exit 1; }
+
+.PHONY: test-nomac
+test-nomac: $(BUILD)/tb_soc_nomac.vvp $(VSOC_NOMAC) $(NOMAC_ELF) $(NOMAC_ELF:.elf=.hex) \
+            $(RV32UI_ELF) $(RV32UI_ELF:.elf=.hex) $(BUILD)/infer/infer_sw.hex
+	@echo "=== without-MAC configuration (HAS_MAC = 0) ==="
+	$(VERILATOR) --lint-only -Wall -Irtl --top-module soc -GHAS_MAC=0 $(RTL)
+	@NM=$(NM) bash scripts/run_soc_tests.sh $(BUILD)/tb_soc_nomac.vvp $(NOMAC_ELF) $(RV32UI_ELF) \
+	    > $(BUILD)/nomac_tests.log || { grep -v '^PASS' $(BUILD)/nomac_tests.log; exit 1; }
+	@tail -n 1 $(BUILD)/nomac_tests.log
+	@mkdir -p $(BUILD)/nomac_infer && cp $(BUILD)/infer/infer_sw.elf $(BUILD)/infer/infer_sw.hex $(BUILD)/nomac_infer/
+	@MAX_CYCLES=2000000000 NM=$(NM) bash scripts/run_soc_tests.sh $(VSOC_NOMAC) $(BUILD)/nomac_infer/infer_sw.elf
+	cd ml && $(PYTHON) check_infer.py ../$(BUILD)/nomac_infer/infer_sw.verilator.out --name sw_nomac
+
+# ---------------------------------------------------------------- benchmarks (Phase 7)
+# `make bench` re-runs the exact-match check for every variant, runs the
+# benchmark program of every variant, and writes build/results.md.
+BENCH_ELF := $(addprefix $(BUILD)/bench/bench_,$(addsuffix .elf,$(INFER_VARIANTS)))
+
+$(BUILD)/bench/bench_%.elf: $(COMMON_OBJ) $(BUILD)/infer/bench.o $(BUILD)/infer/nn.o $(BUILD)/infer/dot_%.o sw/link.ld
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(filter %.o,$^) -lgcc
+
+.PHONY: bench
+bench: test-infer $(VSOC) $(BENCH_ELF) $(BENCH_ELF:.elf=.hex)
+	@echo "=== benchmarks ==="
+	@MAX_CYCLES=2000000000 NM=$(NM) bash scripts/run_soc_tests.sh $(VSOC) $(BENCH_ELF)
+	$(PY) scripts/bench.py --build $(BUILD) --variants $(INFER_VARIANTS) --out $(BUILD)/results.md
+
+# ---------------------------------------------------------------- synthesis (no board)
+# Yosys + nextpnr-ecp5, with and without the MAC unit. The BRAMs are
+# initialised with the mac4 inference program (contents do not affect logic).
+.PHONY: synth results
+synth: $(BUILD)/infer/infer_mac4.hex
+	bash scripts/synth.sh $(BUILD) $(BUILD)/infer/infer_mac4.hex
+	$(PY) scripts/report.py $(BUILD)
+
+# Everything for the README: synthesis, then benchmarks; the tables and the
+# tool-derived synthesis summaries are copied to results/ (committed).
+results: synth bench
+	@mkdir -p results/synth
+	cp $(BUILD)/results.md $(BUILD)/results.json results/
+	cp $(BUILD)/synth/soc_nomac.json $(BUILD)/synth/soc_mac.json results/synth/
+	@echo "results written to results/"
 
 # ---------------------------------------------------------------- model (Phase 3)
 # `make model` regenerates everything from scratch (downloads MNIST, needs torch).
