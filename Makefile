@@ -30,7 +30,7 @@ lint:
 	$(VERILATOR) --lint-only -Wall -Irtl --top-module soc $(RTL)
 
 # ---------------------------------------------------------------- unit tests
-UNIT_TBS := tb_alu tb_regfile tb_immgen tb_branch_unit tb_lsu tb_decoder tb_ram tb_mmio
+UNIT_TBS := tb_alu tb_regfile tb_immgen tb_branch_unit tb_lsu tb_decoder tb_ram tb_mmio tb_mac
 UNIT_VVP := $(addprefix $(BUILD)/unit/,$(addsuffix .vvp,$(UNIT_TBS)))
 
 $(BUILD)/unit/%.vvp: tb/%.v $(RTL) $(RTL_INC) tb/tb_common.vh
@@ -49,7 +49,7 @@ $(BUILD)/tb_soc.vvp: tb/tb_soc.v $(RTL) $(RTL_INC)
 # ---------------------------------------------------------------- directed ISA tests (asm)
 ISA_SRC  := $(wildcard sw/tests/isa/*.S)
 TRAP_SRC := $(wildcard sw/tests/trap/*.S)
-ISA_ELF  := $(patsubst sw/tests/%.S,$(BUILD)/%.elf,$(ISA_SRC) $(TRAP_SRC))
+ISA_ELF  := $(patsubst sw/tests/%.S,$(BUILD)/%.elf,$(ISA_SRC) $(TRAP_SRC)) $(BUILD)/gen/mac_random.elf
 ASM_FLAGS := $(ARCH) -nostdlib -nostartfiles -Isw/tests -T sw/tests/link.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments
 
 $(BUILD)/isa/%.elf: sw/tests/isa/%.S sw/tests/test_macros.h sw/tests/link.ld
@@ -57,6 +57,14 @@ $(BUILD)/isa/%.elf: sw/tests/isa/%.S sw/tests/test_macros.h sw/tests/link.ld
 	$(CC) $(ASM_FLAGS) -o $@ $<
 $(BUILD)/trap/%.elf: sw/tests/trap/%.S sw/tests/test_macros.h sw/tests/link.ld
 	@mkdir -p $(dir $@)
+	$(CC) $(ASM_FLAGS) -o $@ $<
+
+# Random MAC program, generated with a fixed seed and checked against the
+# generator's Python model of the accumulator
+$(BUILD)/gen/mac_random.S: scripts/gen_mac_random.py
+	@mkdir -p $(dir $@)
+	$(PY) scripts/gen_mac_random.py $@ --seed 12345 --blocks 300
+$(BUILD)/gen/mac_random.elf: $(BUILD)/gen/mac_random.S sw/tests/test_macros.h sw/tests/link.ld
 	$(CC) $(ASM_FLAGS) -o $@ $<
 
 %.hex: %.elf scripts/elf2hex.py
@@ -104,7 +112,7 @@ $(BUILD)/sw/lib.o: sw/common/lib.c sw/common/lib.h sw/common/mmio.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fno-builtin -c -o $@ $<
 
-C_TESTS    := hello stack globals swmul nn_unit
+C_TESTS    := hello stack globals swmul mac_c nn_unit_sw nn_unit_mac1 nn_unit_mac4
 C_TEST_ELF := $(addprefix $(BUILD)/c/,$(addsuffix .elf,$(C_TESTS)))
 
 $(BUILD)/c/%.elf: sw/programs/tests/%.c $(COMMON_OBJ) sw/link.ld sw/common/lib.h sw/common/mmio.h
@@ -140,7 +148,7 @@ test-c: $(BUILD)/tb_soc.vvp $(VSOC) $(C_TEST_ELF) $(C_TEST_ELF:.elf=.hex)
 # ---------------------------------------------------------------- inference (Phase 4+)
 # All variants share nn.c and main.c and the same CFLAGS; only the dot
 # product (sw/infer/dot_<variant>.c) differs.
-INFER_VARIANTS := sw
+INFER_VARIANTS := sw mac1 mac4
 INFER_INC := -Isw/infer -Isw/model
 INFER_DEPS := sw/infer/nn.h sw/model/model.h sw/model/test_images.h sw/common/lib.h sw/common/mmio.h
 INFER_ELF := $(addprefix $(BUILD)/infer/infer_,$(addsuffix .elf,$(INFER_VARIANTS)))
@@ -152,10 +160,13 @@ $(BUILD)/infer/%.o: sw/infer/%.c $(INFER_DEPS)
 $(BUILD)/infer/infer_%.elf: $(COMMON_OBJ) $(BUILD)/infer/main.o $(BUILD)/infer/nn.o $(BUILD)/infer/dot_%.o sw/link.ld
 	$(CC) $(CFLAGS) $(LDFLAGS) -Wl,-Map,$(@:.elf=.map) -o $@ $(filter %.o,$^) -lgcc
 
-# nn_unit: requant/argmax/dot unit test, linked with the software dot product
-$(BUILD)/c/nn_unit.elf: sw/programs/tests/nn_unit.c $(COMMON_OBJ) $(BUILD)/infer/nn.o $(BUILD)/infer/dot_sw.o sw/link.ld
+# nn_unit_<variant>: requant/argmax/dot unit test, linked with each dot product
+$(BUILD)/c/nn_unit_%.elf: sw/programs/tests/nn_unit.c $(COMMON_OBJ) $(BUILD)/infer/nn.o $(BUILD)/infer/dot_%.o sw/link.ld
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(INFER_INC) $(LDFLAGS) -o $@ $(COMMON_OBJ) $(BUILD)/infer/nn.o $(BUILD)/infer/dot_sw.o $< -lgcc
+	$(CC) $(CFLAGS) $(INFER_INC) $(LDFLAGS) -o $@ $(COMMON_OBJ) $(BUILD)/infer/nn.o $(BUILD)/infer/dot_$*.o $< -lgcc
+
+# Disassembly of one function, for the instruction checks below
+fn_disasm = $(OBJDUMP) -d $(1) | awk '/^[0-9a-f]+ <$(2)>:/{p=1;next} /^[0-9a-f]+ <.*>:/{p=0} p'
 
 .PHONY: test-infer
 test-infer: $(VSOC) $(INFER_ELF) $(INFER_ELF:.elf=.hex)
@@ -163,7 +174,18 @@ test-infer: $(VSOC) $(INFER_ELF) $(INFER_ELF:.elf=.hex)
 	@for e in $(INFER_ELF); do \
 	    if $(OBJDUMP) -d $$e | grep -E '\s(mul|mulh|mulhu|mulhsu|div|divu|rem|remu)\s' ; then \
 	        echo "FAIL $$e contains M-extension instructions"; exit 1; fi; done
-	@$(NM) $(BUILD)/infer/infer_sw.elf | grep -q ' __mulsi3$$' || { echo "FAIL infer_sw does not use __mulsi3"; exit 1; }
+	@$(call fn_disasm,$(BUILD)/infer/infer_sw.elf,dot_s8) | grep -q '__mulsi3' \
+	    || { echo "FAIL infer_sw dot_s8 does not call __mulsi3"; exit 1; }
+	@# mac1/mac4 dot products: no software multiply, and the custom-0 encodings
+	@# (opcode 0x0b, funct3 011 = mac1 / 001 = mac4) really are there
+	@for v in mac1 mac4; do \
+	    $(call fn_disasm,$(BUILD)/infer/infer_$$v.elf,dot_s8) > $(BUILD)/infer/dot_$$v.dis; \
+	    if grep -q '__mulsi3' $(BUILD)/infer/dot_$$v.dis; then echo "FAIL $$v dot_s8 calls __mulsi3"; exit 1; fi; \
+	done
+	@# word = funct7|rs2|rs1|funct3|rd|0x0b: hex digit 3 = {rs1[0], funct3}, rd = 0
+	@grep -Eq '\s[0-9a-f]{4}[3b]00b\s' $(BUILD)/infer/dot_mac1.dis || { echo "FAIL no mac1 in dot_s8"; exit 1; }
+	@grep -Eq '\s[0-9a-f]{4}[19]00b\s' $(BUILD)/infer/dot_mac4.dis || { echo "FAIL no mac4 in dot_s8"; exit 1; }
+	@echo "check: sw dot uses __mulsi3; mac1/mac4 dots use the custom instructions and no __mulsi3"
 	@MAX_CYCLES=2000000000 NM=$(NM) bash scripts/run_soc_tests.sh $(VSOC) $(INFER_ELF)
 	@set -e; for v in $(INFER_VARIANTS); do \
 	    cd ml && $(PYTHON) check_infer.py ../$(BUILD)/infer/infer_$$v.verilator.out \

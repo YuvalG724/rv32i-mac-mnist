@@ -6,7 +6,8 @@
 //   LOADWB : align/extend the load data and write rd
 //   HALT   : entered on any trap; trap stays high until reset
 //
-// CPI: 2 for all instructions except loads (3).
+// CPI: 2 for all instructions except loads (3). This includes the custom
+// MAC instructions (mac.clr, mac4, mac.rd, mac1).
 `include "defs.vh"
 module cpu (
     input  wire        clk,
@@ -45,12 +46,14 @@ module cpu (
     wire        d_b_imm;
     wire [2:0]  d_imm_sel;
     wire        d_reg_we, d_wb_pc4, d_load, d_store, d_branch, d_jal, d_jalr;
+    wire        d_mac, d_wb_mac;
 
     decoder u_dec (
         .instr(instr), .legal(d_legal), .is_ecall(d_ecall), .is_ebreak(d_ebreak),
         .alu_op(d_alu_op), .a_sel(d_a_sel), .b_imm(d_b_imm), .imm_sel(d_imm_sel),
         .reg_we(d_reg_we), .wb_pc4(d_wb_pc4), .is_load(d_load), .is_store(d_store),
-        .is_branch(d_branch), .is_jal(d_jal), .is_jalr(d_jalr)
+        .is_branch(d_branch), .is_jal(d_jal), .is_jalr(d_jalr),
+        .is_mac(d_mac), .wb_mac(d_wb_mac)
     );
 
     wire [31:0] imm;
@@ -112,6 +115,13 @@ module cpu (
     end
     wire ex_trap = (ex_cause != `TRAP_NONE);
 
+    // ---------------- MAC unit ----------------
+    // Updates on the edge that ends EXEC of a legal MAC instruction.
+    wire [31:0] mac_acc;
+    wire        mac_en = (state == S_EXEC) & d_mac & ~ex_trap;
+    mac u_mac (.clk(clk), .rst(rst), .en(mac_en), .op(instr[13:12]),
+               .a(rs1v), .b(rs2v), .acc(mac_acc));
+
     // ---------------- memory interface and write-back ----------------
     always @(*) begin
         mem_addr  = pc;
@@ -121,7 +131,7 @@ module cpu (
         mem_wdata = st_wdata;
         rf_we     = 1'b0;
         rf_waddr  = instr[11:7];
-        rf_wdata  = d_wb_pc4 ? pc_plus4 : alu_y;
+        rf_wdata  = d_wb_mac ? mac_acc : d_wb_pc4 ? pc_plus4 : alu_y;
 
         case (state)
             S_FETCH: begin

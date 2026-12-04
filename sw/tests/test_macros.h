@@ -108,6 +108,12 @@ fail:                                               \
     lui  reg, %hi(sym);                             \
     addi reg, reg, %lo(sym);
 
+/* Custom-0 MAC instructions (unused register fields are x0). */
+#define MAC_CLR         .insn r 0x0B, 0, 0, x0, x0, x0
+#define MAC4(a, b)      .insn r 0x0B, 1, 0, x0, a, b
+#define MAC_RD(d)       .insn r 0x0B, 2, 0, d, x0, x0
+#define MAC1(a, b)      .insn r 0x0B, 3, 0, x0, a, b
+
 /* Expected-trap tests: define the expected cause as an absolute symbol. */
 #define EXPECT_TRAP(cause)                          \
     .globl EXPECT_CAUSE;                            \

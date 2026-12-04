@@ -1,6 +1,8 @@
 // Instruction decoder for RV32I. Purely combinational.
 // legal = 0 for any encoding outside RV32I (the CPU traps on it).
 // ecall/ebreak are reported as legal with their own flags; the CPU traps on them.
+// custom-0 (opcode 0x0B) carries the MAC instructions (funct7 = 0):
+//   funct3 000 mac.clr, 001 mac4 rs1,rs2, 010 mac.rd rd, 011 mac1 rs1,rs2
 `include "defs.vh"
 module decoder (
     input  wire [31:0] instr,
@@ -17,8 +19,13 @@ module decoder (
     output reg         is_store,
     output reg         is_branch,
     output reg         is_jal,
-    output reg         is_jalr
+    output reg         is_jalr,
+    output reg         is_mac,    // custom-0 MAC instruction; op = funct3[1:0]
+    output reg         wb_mac     // 1: rd = MAC accumulator (mac.rd)
 );
+    wire [4:0] rd  = instr[11:7];
+    wire [4:0] rs1 = instr[19:15];
+    wire [4:0] rs2 = instr[24:20];
     wire [6:0] opcode = instr[6:0];
     wire [2:0] funct3 = instr[14:12];
     wire [6:0] funct7 = instr[31:25];
@@ -38,6 +45,8 @@ module decoder (
         is_branch = 1'b0;
         is_jal    = 1'b0;
         is_jalr   = 1'b0;
+        is_mac    = 1'b0;
+        wb_mac    = 1'b0;
 
         case (opcode)
             `OP_LUI: begin
@@ -116,11 +125,28 @@ module decoder (
                 is_ebreak = (instr == 32'h00100073);
                 legal     = is_ecall || is_ebreak;
             end
+            `OP_CUSTOM0: begin  // MAC unit; fields an instruction does not use must be x0
+                is_mac = 1'b1;
+                b_imm  = 1'b0;
+                case (funct3)
+                    3'b000:  legal = (funct7 == 7'd0) && (rd == 5'd0) && (rs1 == 5'd0) && (rs2 == 5'd0); // mac.clr
+                    3'b001:  legal = (funct7 == 7'd0) && (rd == 5'd0);                                  // mac4
+                    3'b010: begin                                                                        // mac.rd
+                        legal  = (funct7 == 7'd0) && (rs1 == 5'd0) && (rs2 == 5'd0);
+                        reg_we = 1'b1;
+                        wb_mac = 1'b1;
+                    end
+                    3'b011:  legal = (funct7 == 7'd0) && (rd == 5'd0);                                  // mac1
+                    default: legal = 1'b0;
+                endcase
+            end
             default: legal = 1'b0;
         endcase
 
         // Never let side effects leak from an illegal encoding.
         if (!legal) begin
+            is_mac    = 1'b0;
+            wb_mac    = 1'b0;
             reg_we    = 1'b0;
             is_load   = 1'b0;
             is_store  = 1'b0;
